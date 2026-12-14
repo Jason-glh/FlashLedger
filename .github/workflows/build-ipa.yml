@@ -9,7 +9,7 @@ on:
 jobs:
   build-ipa:
     name: Build FlashLedger IPA
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     permissions:
       contents: write
 
