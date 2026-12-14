@@ -7,6 +7,7 @@ enum StatsPeriod: String, CaseIterable, Identifiable {
     case week = "按周"
     case month = "按月"
     case year = "按年"
+    case custom = "自定义"
 
     var id: String { rawValue }
 }
@@ -18,6 +19,8 @@ struct StatsView: View {
     @State private var period: StatsPeriod = .month
     @State private var selectedType: TransactionType = .expense
     @State private var anchorDate: Date = Date()
+    @State private var customStartDate: Date = Calendar.current.date(byAdding: .day, value: -29, to: Date()) ?? Date()
+    @State private var customEndDate: Date = Date()
 
     private var categoryById: [UUID: LedgerCategory] {
         Dictionary(uniqueKeysWithValues: allCategories.map { ($0.id, $0) })
@@ -25,7 +28,7 @@ struct StatsView: View {
 
     private var currentInterval: DateInterval {
         var cal = Calendar(identifier: .gregorian)
-        cal.firstWeekday = 2 // 周一为每周第一天
+        cal.firstWeekday = 2
         switch period {
         case .week:
             return cal.dateInterval(of: .weekOfYear, for: anchorDate) ?? DateInterval(start: anchorDate, duration: 86400 * 7)
@@ -33,6 +36,11 @@ struct StatsView: View {
             return cal.dateInterval(of: .month, for: anchorDate) ?? DateInterval(start: anchorDate, duration: 86400 * 30)
         case .year:
             return cal.dateInterval(of: .year, for: anchorDate) ?? DateInterval(start: anchorDate, duration: 86400 * 365)
+        case .custom:
+            let start = cal.startOfDay(for: min(customStartDate, customEndDate))
+            let endInclusive = cal.startOfDay(for: max(customStartDate, customEndDate))
+            let endExclusive = cal.date(byAdding: .day, value: 1, to: endInclusive) ?? endInclusive
+            return DateInterval(start: start, end: max(start, endExclusive))
         }
     }
 
@@ -98,6 +106,39 @@ struct StatsView: View {
                     .reduce(Int64(0)) { $0 + $1.amountCents }
                 return TrendBucket(id: month, label: "\(month)月", cents: sum)
             }
+
+        case .custom:
+            let totalDays = max(1, cal.dateComponents([.day], from: interval.start, to: interval.end).day ?? 1)
+            if totalDays <= 45 {
+                let strideStep = max(1, totalDays / 6)
+                let df = DateFormatter()
+                df.dateFormat = "M/d"
+                return (0..<totalDays).map { offset in
+                    let dayStart = cal.date(byAdding: .day, value: offset, to: interval.start) ?? interval.start
+                    let sum = filteredRecords
+                        .filter { cal.isDate($0.date, inSameDayAs: dayStart) }
+                        .reduce(Int64(0)) { $0 + $1.amountCents }
+                    let label = (offset == 0 || offset == totalDays - 1 || offset % strideStep == 0) ? df.string(from: dayStart) : ""
+                    return TrendBucket(id: offset, label: label, cents: sum)
+                }
+            } else {
+                // 跨度较长时按月份聚合展示柱状趋势
+                var buckets: [TrendBucket] = []
+                var cursor = cal.date(from: cal.dateComponents([.year, .month], from: interval.start)) ?? interval.start
+                var idx = 0
+                let df = DateFormatter()
+                df.dateFormat = "yy/M"
+                while cursor < interval.end && idx < 36 {
+                    let nextMonth = cal.date(byAdding: .month, value: 1, to: cursor) ?? interval.end
+                    let sum = filteredRecords
+                        .filter { $0.date >= cursor && $0.date < nextMonth }
+                        .reduce(Int64(0)) { $0 + $1.amountCents }
+                    buckets.append(TrendBucket(id: idx, label: df.string(from: cursor), cents: sum))
+                    cursor = nextMonth
+                    idx += 1
+                }
+                return buckets
+            }
         }
     }
 
@@ -158,33 +199,44 @@ struct StatsView: View {
             }
             .pickerStyle(.segmented)
 
-            HStack {
-                Button {
-                    shiftPeriod(by: -1)
-                } label: {
-                    Image(systemName: "chevron.left.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
+            if period == .custom {
+                HStack {
+                    DatePicker("起", selection: $customStartDate, displayedComponents: .date)
+                        .environment(\.locale, Locale(identifier: "zh_CN"))
+                    Spacer()
+                    DatePicker("止", selection: $customEndDate, in: customStartDate..., displayedComponents: .date)
+                        .environment(\.locale, Locale(identifier: "zh_CN"))
                 }
+                .font(.caption)
+            } else {
+                HStack {
+                    Button {
+                        shiftPeriod(by: -1)
+                    } label: {
+                        Image(systemName: "chevron.left.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                    }
 
-                Spacer()
+                    Spacer()
 
-                VStack(spacing: 3) {
-                    Text(periodTitle)
-                        .font(.subheadline.weight(.semibold))
-                    Text("共 \(filteredRecords.count) 笔\(selectedType.title)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                    VStack(spacing: 3) {
+                        Text(periodTitle)
+                            .font(.subheadline.weight(.semibold))
+                        Text("共 \(filteredRecords.count) 笔\(selectedType.title)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
-                Spacer()
+                    Spacer()
 
-                Button {
-                    shiftPeriod(by: 1)
-                } label: {
-                    Image(systemName: "chevron.right.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
+                    Button {
+                        shiftPeriod(by: 1)
+                    } label: {
+                        Image(systemName: "chevron.right.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
@@ -324,6 +376,9 @@ struct StatsView: View {
         case .year:
             f.dateFormat = "yyyy年"
             return f.string(from: anchorDate)
+        case .custom:
+            f.dateFormat = "yyyy.M.d"
+            return "\(f.string(from: customStartDate))-\(f.string(from: customEndDate))"
         }
     }
 
@@ -334,6 +389,7 @@ struct StatsView: View {
         case .week: comp = .weekOfYear
         case .month: comp = .month
         case .year: comp = .year
+        case .custom: return
         }
         if let shifted = cal.date(byAdding: comp, value: step, to: anchorDate) {
             anchorDate = shifted

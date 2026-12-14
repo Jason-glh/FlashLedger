@@ -2,6 +2,13 @@ import SwiftUI
 import SwiftData
 import UIKit
 
+enum HomeDateQueryMode: String, CaseIterable, Identifiable {
+    case cycle = "月度账期"
+    case customRange = "自定义日期"
+
+    var id: String { rawValue }
+}
+
 struct HomeView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \ExpenseRecord.date, order: .reverse) private var allRecords: [ExpenseRecord]
@@ -10,17 +17,24 @@ struct HomeView: View {
     let onOpenKeypad: () -> Void
     let onEditRecord: (ExpenseRecord) -> Void
 
-    @State private var currentMonthAnchor: Date = Date()
+    /// 每月账期起始日（1~28；例如设为 15，则账期为 2026.12.15–2027.1.14）
+    @AppStorage("flashledger.billingCycleStartDay") private var billingCycleStartDay: Int = 1
+    @AppStorage("flashledger.hideHomeAmounts") private var hideAmounts: Bool = false
+
+    @State private var dateQueryMode: HomeDateQueryMode = .cycle
+    /// 月度账期偏移（0 = 当前所在账期，-1 = 上一账期，+1 = 下一账期）
+    @State private var cycleOffset: Int = 0
+    @State private var customStartDate: Date = Calendar.current.date(byAdding: .day, value: -29, to: Date()) ?? Date()
+    @State private var customEndDate: Date = Date()
+    @State private var showDateRangeSheet: Bool = false
+
     @State private var quickSentenceInput: String = ""
     @State private var toastText: String?
 
-    // 搜索与高级筛选状态
+    // 搜索与分类/金额附加筛选状态
     @State private var isFilterExpanded: Bool = false
     @State private var searchKeyword: String = ""
     @State private var filterCategoryId: UUID?
-    @State private var useDateRangeFilter: Bool = false
-    @State private var filterStartDate: Date = Calendar.current.date(byAdding: .month, value: -1, to: Date()) ?? Date()
-    @State private var filterEndDate: Date = Date()
     @State private var minAmountText: String = ""
     @State private var maxAmountText: String = ""
 
@@ -28,29 +42,44 @@ struct HomeView: View {
         Dictionary(uniqueKeysWithValues: allCategories.map { ($0.id, $0) })
     }
 
-    private var isFilteringActive: Bool {
+    /// 当前生效的起止日期（均为闭区间自然日：startOfDay(start) ... startOfDay(end)）
+    private var activeDateRange: (start: Date, end: Date) {
+        let cal = Calendar.current
+        switch dateQueryMode {
+        case .cycle:
+            let baseRange = Self.computeBillingCycle(containing: Date(), startDay: billingCycleStartDay, calendar: cal)
+            guard cycleOffset != 0 else { return baseRange }
+            let shiftedStart = cal.date(byAdding: .month, value: cycleOffset, to: baseRange.start) ?? baseRange.start
+            let nextStart = cal.date(byAdding: .month, value: 1, to: shiftedStart) ?? shiftedStart
+            let shiftedEnd = cal.date(byAdding: .day, value: -1, to: nextStart) ?? shiftedStart
+            return (cal.startOfDay(for: shiftedStart), cal.startOfDay(for: shiftedEnd))
+
+        case .customRange:
+            let s = cal.startOfDay(for: min(customStartDate, customEndDate))
+            let e = cal.startOfDay(for: max(customStartDate, customEndDate))
+            return (s, e)
+        }
+    }
+
+    private var isExtraFilteringActive: Bool {
         !searchKeyword.trimmingCharacters(in: .whitespaces).isEmpty
             || filterCategoryId != nil
-            || useDateRangeFilter
             || !minAmountText.isEmpty
             || !maxAmountText.isEmpty
     }
 
     private var displayedRecords: [ExpenseRecord] {
         let cal = Calendar.current
+        let range = activeDateRange
+        let upperExclusive = cal.date(byAdding: .day, value: 1, to: range.end) ?? range.end
+
         let minCents = CurrencyFormatter.parseToCents(minAmountText)
         let maxCents = CurrencyFormatter.parseToCents(maxAmountText)
         let trimmedKeyword = searchKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return allRecords.filter { record in
-            if useDateRangeFilter {
-                let start = cal.startOfDay(for: filterStartDate)
-                let end = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: filterEndDate)) ?? filterEndDate
-                guard record.date >= start && record.date < end else { return false }
-            } else if !isFilteringActive {
-                guard cal.isDate(record.date, equalTo: currentMonthAnchor, toGranularity: .month) else {
-                    return false
-                }
+            guard record.date >= range.start && record.date < upperExclusive else {
+                return false
             }
 
             if let catId = filterCategoryId, record.categoryId != catId {
@@ -96,7 +125,7 @@ struct HomeView: View {
                 List {
                     Section {
                         summaryCard
-                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 6, trailing: 16))
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
                     }
@@ -135,7 +164,6 @@ struct HomeView: View {
                         }
                     }
 
-                    // 留出底部悬浮快记栏空间
                     Section {
                         Color.clear.frame(height: 68)
                             .listRowBackground(Color.clear)
@@ -150,17 +178,42 @@ struct HomeView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    monthSwitcher
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        withAnimation(.snappy) {
-                            isFilterExpanded.toggle()
+                    if dateQueryMode == .customRange || cycleOffset != 0 {
+                        Button("回到当期") {
+                            withAnimation(.snappy) {
+                                dateQueryMode = .cycle
+                                cycleOffset = 0
+                            }
                         }
-                    } label: {
-                        Image(systemName: isFilteringActive ? "line.3.horizontal.decrease.circle.fill" : "magnifyingglass")
+                        .font(.caption.weight(.semibold))
                     }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 14) {
+                        Button {
+                            showDateRangeSheet = true
+                        } label: {
+                            Image(systemName: dateQueryMode == .customRange ? "calendar.badge.clock" : "calendar")
+                        }
+
+                        Button {
+                            withAnimation(.snappy) {
+                                isFilterExpanded.toggle()
+                            }
+                        } label: {
+                            Image(systemName: isExtraFilteringActive ? "line.3.horizontal.decrease.circle.fill" : "magnifyingglass")
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showDateRangeSheet) {
+                HomeDateRangeSheet(
+                    mode: $dateQueryMode,
+                    billingCycleStartDay: $billingCycleStartDay,
+                    cycleOffset: $cycleOffset,
+                    customStartDate: $customStartDate,
+                    customEndDate: $customEndDate
+                )
             }
             .overlay(alignment: .top) {
                 if let toastText {
@@ -177,75 +230,143 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - Components
-
-    private var monthSwitcher: some View {
-        HStack(spacing: 6) {
-            Button {
-                shiftMonth(by: -1)
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.caption.weight(.bold))
-            }
-
-            Text(monthTitle(for: currentMonthAnchor))
-                .font(.subheadline.weight(.semibold))
-
-            Button {
-                shiftMonth(by: 1)
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.bold))
-            }
-        }
-    }
+    // MARK: - Summary Card (参照截图样式：顶部可点击日期区间 + 彩色竖条 + 小眼睛隐藏金额)
 
     private var summaryCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(isFilteringActive ? "筛选结果总支出" : "本月总支出")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if isFilteringActive {
-                    Button("重置筛选") {
-                        resetFilters()
+        let range = activeDateRange
+        let periodPrefix = (dateQueryMode == .cycle) ? "月" : "区间"
+
+        return VStack(alignment: .leading, spacing: 16) {
+            // 顶部日期范围行：如 "2026.12.15–2027.1.14 ⌄" + 左右快速翻期
+            HStack(spacing: 8) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showDateRangeSheet = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Text("\(dotDateString(range.start))–\(dotDateString(range.end))")
+                            .font(.system(size: 16, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.primary)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.secondary)
                     }
-                    .font(.caption.weight(.semibold))
+                    .padding(.vertical, 2)
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                if dateQueryMode == .cycle {
+                    HStack(spacing: 12) {
+                        Button {
+                            withAnimation(.snappy) { cycleOffset -= 1 }
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 26, height: 26)
+                                .background(Color.secondary.opacity(0.12), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            withAnimation(.snappy) { cycleOffset += 1 }
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 26, height: 26)
+                                .background(Color.secondary.opacity(0.12), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 } else {
-                    Text("共 \(displayedRecords.count) 笔")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text("自定义查询")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
                 }
             }
 
-            Text(CurrencyFormatter.format(cents: totalExpenseCents, alwaysShowDecimals: true))
-                .font(.system(size: 34, weight: .bold, design: .rounded))
-
-            HStack(spacing: 24) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("收入")
-                        .font(.caption)
+            // 主支出区域：蓝色竖条 + 标题 + 大字号金额 + 隐藏金额小眼睛
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Capsule()
+                        .fill(Color.blue)
+                        .frame(width: 3.5, height: 13)
+                    Text(isExtraFilteringActive ? "筛选支出" : "\(periodPrefix)支出")
+                        .font(.footnote.weight(.medium))
                         .foregroundStyle(.secondary)
-                    Text(CurrencyFormatter.format(cents: totalIncomeCents, alwaysShowDecimals: true))
-                        .font(.system(.subheadline, design: .rounded).weight(.semibold))
-                        .foregroundStyle(.green)
+
+                    Spacer()
+
+                    if isExtraFilteringActive {
+                        Button("清除筛选") {
+                            resetExtraFilters()
+                        }
+                        .font(.caption.weight(.semibold))
+                    } else {
+                        Text("共 \(displayedRecords.count) 笔")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("结余")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                HStack(alignment: .center, spacing: 10) {
+                    Text(hideAmounts ? "¥ ****" : CurrencyFormatter.format(cents: totalExpenseCents, alwaysShowDecimals: true))
+                        .font(.system(size: 34, weight: .bold, design: .rounded))
+
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        hideAmounts.toggle()
+                    } label: {
+                        Image(systemName: hideAmounts ? "eye.slash.fill" : "eye.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.tertiary)
+                            .padding(6)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            // 底部收入与结余并排：橙色竖条 + 绿色竖条
+            HStack(spacing: 32) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Capsule()
+                            .fill(Color.orange)
+                            .frame(width: 3.5, height: 12)
+                        Text("\(periodPrefix)收入")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(hideAmounts ? "¥ ****" : CurrencyFormatter.format(cents: totalIncomeCents, alwaysShowDecimals: true))
+                        .font(.system(size: 17, weight: .semibold, design: .rounded))
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Capsule()
+                            .fill(Color.green)
+                            .frame(width: 3.5, height: 12)
+                        Text("\(periodPrefix)结余")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     let net = totalIncomeCents - totalExpenseCents
-                    let prefix = net >= 0 ? "+" : "-"
-                    Text("\(prefix)\(CurrencyFormatter.format(cents: abs(net), alwaysShowDecimals: true))")
-                        .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                    let prefix = net < 0 ? "-" : ""
+                    Text(hideAmounts ? "¥ ****" : "\(prefix)\(CurrencyFormatter.format(cents: abs(net), alwaysShowDecimals: true))")
+                        .font(.system(size: 17, weight: .semibold, design: .rounded))
                 }
             }
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .shadow(color: .black.opacity(0.04), radius: 10, y: 4)
     }
 
     private var advancedFilterPanel: some View {
@@ -289,19 +410,6 @@ struct HomeView: View {
                     .keyboardType(.decimalPad)
                     .textFieldStyle(.roundedBorder)
             }
-
-            Toggle("按自定义日期范围筛选", isOn: $useDateRangeFilter)
-                .font(.caption)
-
-            if useDateRangeFilter {
-                HStack {
-                    DatePicker("起", selection: $filterStartDate, displayedComponents: .date)
-                        .environment(\.locale, Locale(identifier: "zh_CN"))
-                    DatePicker("止", selection: $filterEndDate, displayedComponents: .date)
-                        .environment(\.locale, Locale(identifier: "zh_CN"))
-                }
-                .font(.caption)
-            }
         }
         .padding(.vertical, 4)
     }
@@ -314,15 +422,17 @@ struct HomeView: View {
             Text(dayHeaderTitle(for: day))
                 .font(.caption.weight(.semibold))
             Spacer()
-            HStack(spacing: 10) {
-                if dayIncome > 0 {
-                    Text("收 \(CurrencyFormatter.format(cents: dayIncome))")
+            if !hideAmounts {
+                HStack(spacing: 10) {
+                    if dayIncome > 0 {
+                        Text("收 \(CurrencyFormatter.format(cents: dayIncome))")
+                    }
+                    if dayExpense > 0 {
+                        Text("支 \(CurrencyFormatter.format(cents: dayExpense))")
+                    }
                 }
-                if dayExpense > 0 {
-                    Text("支 \(CurrencyFormatter.format(cents: dayExpense))")
-                }
+                .font(.system(.caption, design: .rounded))
             }
-            .font(.system(.caption, design: .rounded))
         }
     }
 
@@ -363,7 +473,7 @@ struct HomeView: View {
 
             Spacer()
 
-            Text(record.signedFormattedAmount)
+            Text(hideAmounts ? "****" : record.signedFormattedAmount)
                 .font(.system(size: 18, weight: .semibold, design: .rounded))
                 .foregroundStyle(record.type == .income ? Color.green : Color.primary)
         }
@@ -375,10 +485,10 @@ struct HomeView: View {
             Image(systemName: "sparkles.rectangle.stack")
                 .font(.system(size: 38))
                 .foregroundStyle(.secondary.opacity(0.6))
-            Text(isFilteringActive ? "没有符合筛选条件的账单" : "本月还没有记账")
+            Text(isExtraFilteringActive ? "没有符合筛选条件的账单" : "该日期区间内还没有记账")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
-            Text("试试下方输入「早饭豆浆油条 8.5」或点 + 键盘快记")
+            Text("点击卡片顶部日期可随时切换任意查询区间")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
         }
@@ -428,7 +538,26 @@ struct HomeView: View {
         .padding(.bottom, 10)
     }
 
-    // MARK: - Actions & Formatting
+    // MARK: - Billing Cycle & Actions
+
+    static func computeBillingCycle(containing referenceDate: Date, startDay: Int, calendar: Calendar) -> (start: Date, end: Date) {
+        let clampedDay = min(max(startDay, 1), 28)
+        let comps = calendar.dateComponents([.year, .month, .day], from: referenceDate)
+        let currentDay = comps.day ?? 1
+
+        var startComps = DateComponents()
+        startComps.year = comps.year
+        startComps.month = comps.month
+        startComps.day = clampedDay
+
+        var cycleStart = calendar.date(from: startComps) ?? calendar.startOfDay(for: referenceDate)
+        if currentDay < clampedDay {
+            cycleStart = calendar.date(byAdding: .month, value: -1, to: cycleStart) ?? cycleStart
+        }
+        let nextCycleStart = calendar.date(byAdding: .month, value: 1, to: cycleStart) ?? cycleStart
+        let cycleEnd = calendar.date(byAdding: .day, value: -1, to: nextCycleStart) ?? cycleStart
+        return (calendar.startOfDay(for: cycleStart), calendar.startOfDay(for: cycleEnd))
+    }
 
     private func submitQuickSentence() {
         guard let parsed = SentenceParser.parse(quickSentenceInput, in: modelContext) else {
@@ -459,16 +588,9 @@ struct HomeView: View {
         BackupManager.shared.performAutoBackup(in: modelContext)
     }
 
-    private func shiftMonth(by offset: Int) {
-        if let next = Calendar.current.date(byAdding: .month, value: offset, to: currentMonthAnchor) {
-            currentMonthAnchor = next
-        }
-    }
-
-    private func resetFilters() {
+    private func resetExtraFilters() {
         searchKeyword = ""
         filterCategoryId = nil
-        useDateRangeFilter = false
         minAmountText = ""
         maxAmountText = ""
     }
@@ -486,10 +608,9 @@ struct HomeView: View {
         }
     }
 
-    private func monthTitle(for date: Date) -> String {
+    private func dotDateString(_ date: Date) -> String {
         let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "yyyy年M月"
+        f.dateFormat = "yyyy.M.d"
         return f.string(from: date)
     }
 
@@ -506,6 +627,150 @@ struct HomeView: View {
     private func timeString(for date: Date) -> String {
         let f = DateFormatter()
         f.dateFormat = "HH:mm"
+        return f.string(from: date)
+    }
+}
+
+// MARK: - 首页自定义日期区间 & 月账期选择弹窗
+
+private struct HomeDateRangeSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    @Binding var mode: HomeDateQueryMode
+    @Binding var billingCycleStartDay: Int
+    @Binding var cycleOffset: Int
+    @Binding var customStartDate: Date
+    @Binding var customEndDate: Date
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("查询模式", selection: $mode) {
+                        ForEach(HomeDateQueryMode.allCases) { item in
+                            Text(item.rawValue).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                }
+
+                if mode == .customRange {
+                    Section("快捷日期预设") {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                presetButton("今天") { applyPresetDays(0) }
+                                presetButton("近 7 天") { applyPresetDays(6) }
+                                presetButton("近 30 天") { applyPresetDays(29) }
+                                presetButton("本月") { applyCurrentCalendarMonth() }
+                                presetButton("上月") { applyPreviousCalendarMonth() }
+                                presetButton("今年以来") { applyCurrentYear() }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
+                    Section("自由选择起止日期") {
+                        DatePicker("开始日期", selection: $customStartDate, displayedComponents: .date)
+                            .environment(\.locale, Locale(identifier: "zh_CN"))
+
+                        DatePicker("结束日期", selection: $customEndDate, in: customStartDate..., displayedComponents: .date)
+                            .environment(\.locale, Locale(identifier: "zh_CN"))
+                    }
+                } else {
+                    Section {
+                        Stepper("每月账期起始日：\(billingCycleStartDay) 日", value: $billingCycleStartDay, in: 1...28)
+
+                        let preview = HomeView.computeBillingCycle(
+                            containing: Date(),
+                            startDay: billingCycleStartDay,
+                            calendar: .current
+                        )
+                        HStack {
+                            Text("当前账期范围")
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(formatDot(preview.start))–\(formatDot(preview.end))")
+                                .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                        }
+
+                        if cycleOffset != 0 {
+                            Button("回到最新当前账期") {
+                                cycleOffset = 0
+                            }
+                        }
+                    } header: {
+                        Text("固定月度账期设置")
+                    } footer: {
+                        Text("例如设为 15 日（发薪日），首页会自动按「本月15日–下月14日」统计整月收支；设为 1 日即为标准自然月。")
+                    }
+                }
+            }
+            .navigationTitle("选择查询日期")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func presetButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                .foregroundStyle(Color.accentColor)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func applyPresetDays(_ daysBack: Int) {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        customEndDate = today
+        customStartDate = cal.date(byAdding: .day, value: -daysBack, to: today) ?? today
+    }
+
+    private func applyCurrentCalendarMonth() {
+        let cal = Calendar.current
+        if let interval = cal.dateInterval(of: .month, for: Date()) {
+            customStartDate = interval.start
+            customEndDate = cal.date(byAdding: .day, value: -1, to: interval.end) ?? Date()
+        }
+    }
+
+    private func applyPreviousCalendarMonth() {
+        let cal = Calendar.current
+        if let prevMonth = cal.date(byAdding: .month, value: -1, to: Date()),
+           let interval = cal.dateInterval(of: .month, for: prevMonth) {
+            customStartDate = interval.start
+            customEndDate = cal.date(byAdding: .day, value: -1, to: interval.end) ?? prevMonth
+        }
+    }
+
+    private func applyCurrentYear() {
+        let cal = Calendar.current
+        if let interval = cal.dateInterval(of: .year, for: Date()) {
+            customStartDate = interval.start
+            customEndDate = cal.startOfDay(for: Date())
+        }
+    }
+
+    private func formatDot(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy.M.d"
         return f.string(from: date)
     }
 }
